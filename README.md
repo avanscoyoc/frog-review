@@ -9,6 +9,10 @@ We're building a training dataset for a California frog call classifier to impro
    - macOS or Linux: `curl -fsSL https://pixi.sh/install.sh | sh`
    - Windows (PowerShell): `powershell -ExecutionPolicy ByPass -c "irm -useb https://pixi.sh/install.ps1 | iex"`
 3. **Start JupyterLab.** In the repo folder, run `pixi run jupyter`. The first run installs everything, which takes a few minutes, then JupyterLab opens in your browser.
+```bash
+cd path/to/downloaded/repo/frog-review
+pixi run jupyter
+```
 
 ## Overview
 
