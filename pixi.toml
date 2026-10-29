@@ -1,0 +1,21 @@
+[workspace]
+authors = ["avanscoyoc <amy.e.van.scoyoc@gmail.com>"]
+channels = ["conda-forge"]
+name = "frog-review"
+platforms = ["osx-arm64", "osx-64", "linux-64", "linux-aarch64", "win-64"]
+version = "0.1.0"
+
+[dependencies]
+python = "3.12.*"
+jupyterlab = ">=4.6.4,<5"
+ipykernel = ">=7.4.0,<8"
+# botocore (jupyter-bioacoustic -> boto3) needs python-dateutil < 3; without this pin, solving never finishes
+python-dateutil = "<3"
+
+[pypi-dependencies]
+jupyter-bioacoustic = "==0.9.3"  # the version named in the README's Methods
+
+[tasks]
+# Opens the browser already logged in (no token to copy).
+# iopub_data_rate_limit: jupyter_bioacoustic sends audio as notebook output, which the 1 MB/s default cuts off
+jupyter = "jupyter lab --ServerApp.iopub_data_rate_limit=1e10"

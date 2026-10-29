@@ -1,0 +1,23 @@
+# Environment
+.pixi/
+
+# Data and results. The notebook makes them, and the audio isn't ours to redistribute.
+/output/
+/exports/
+/dataset/
+
+# Audio, wherever it ends up (in any case, e.g. .wav or .WAV)
+*.[wW][aA][vV]
+*.[fF][lL][aA][cC]
+*.[mM][pP]3
+*.[mM]4[aA]
+*.[oO][gG][gG]
+
+# Python and Jupyter
+__pycache__/
+.ipynb_checkpoints/
+
+# OS files
+.DS_Store
+Thumbs.db
+desktop.ini
