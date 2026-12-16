@@ -9,6 +9,10 @@ We're building a training dataset for a California frog call classifier to impro
    - macOS or Linux: `curl -fsSL https://pixi.sh/install.sh | sh`
    - Windows (PowerShell): `powershell -ExecutionPolicy ByPass -c "irm -useb https://pixi.sh/install.ps1 | iex"`
 3. **Start JupyterLab.** In the repo folder, run `pixi run jupyter`. The first run installs everything, which takes a few minutes, then JupyterLab opens in your browser.
+```bash
+cd path/to/downloaded/repo/frog-review
+pixi run jupyter
+```
 
 ## Protocol
 
@@ -26,4 +30,3 @@ We're building a training dataset for a California frog call classifier to impro
 
 **Need more clips?** Once every clip is labeled, set `ROUNDS = 2` in step 1 and run all cells again. This adds up to 25 more clips per site, from nights not sampled yet. A site stops at 75 clips.
 
-**Ready to annotate a new dataset?** Change `DATASET_NAME`, and update the other settings in step 1 of the notebook. This will create a new export subfolder for your new dataset. Repeat the protocol above.
