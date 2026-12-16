@@ -46,7 +46,7 @@ LABEL_DIR = "labels"  # the annotator writes frog_labels_<initials>.csv here
 
 AUDIO_EXTENSIONS = {".wav", ".flac", ".mp3", ".ogg"}
 SEP = "__"  # joins the parts of an ID: dataset__site__recording__s000000
-BACKGROUND_COLUMNS = ["insects", "birds_mammals", "rain", "wind", "water", "human", "handling"]
+BACKGROUND_COLUMNS = ["insects", "birds_mammals", "water", "wind", "human", "machine_static"]  # as in config/form.yaml
 HIGH_RES_SUBTYPES = {"PCM_24", "PCM_32", "FLOAT", "DOUBLE"}
 
 DESIGN_KEYS = ["nights_per_site", "segments_per_night", "segment_seconds", "min_gap_seconds",
