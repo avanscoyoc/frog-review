@@ -1,8 +1,8 @@
 """Sampling, clipping, label checks and export for the frog labeling workflow.
 
-Collaborator (frog_sampling.ipynb):
-    load_config -> sample (adds a round of clips while there are fewer than ROUNDS) -> annotate
-    -> export_source
+Collaborator:
+    load_config -> sample (adds a round of clips while there are fewer than ROUNDS)
+    -> label in the annotator -> export_source
 
 Sampling, per site and round: the site's nights with audio inside HOURS and MONTHS are
 split into nights_per_site equal groups in date order, and one night is drawn from each.
@@ -14,15 +14,16 @@ hour the next day; a file with no time in its name is its own night.
 Project lead:
     ingest_source (one call per received zip) -> build_dataset (one merged, labeled table)
 
-Everything made for a dataset goes in exports/<source>/ (segments, clips, labels, settings),
-so exporting is just zipping that folder. Every path is relative to the repo folder, where
-the notebook runs.
+Everything made for a dataset goes in exports/<dataset_name>/ (segments, clips, labels, settings),
+so exporting is just zipping that folder. Every path is relative to the repo folder.
 """
 from __future__ import annotations
 
+import json
 import re
 import shutil
 import tempfile
+import unicodedata
 import zipfile
 import zlib
 from datetime import date, datetime
@@ -34,10 +35,9 @@ import soundfile as sf
 import yaml
 
 DESIGN_YAML = Path("config/sampling.yaml")  # sampling design, set by the project lead
-ANNOTATOR_YAML = "config/annotator.yaml"  # views, instructions and form; paths are set in annotate()
-EXPORTS_DIR = Path("exports")  # one folder per SOURCE; the audio folder is only ever read
+EXPORTS_DIR = Path("exports")  # one folder per DATASET_NAME; the audio folder is only ever read
 
-# File names inside exports/<source>/
+# File names inside exports/<dataset_name>/
 INVENTORY_CSV = "inventory.csv"
 SEGMENTS_CSV = "segments.csv"  # the annotator loads this file
 LOCK_YAML = "source.yaml"
@@ -45,52 +45,59 @@ CLIP_DIR = "clips"
 LABEL_DIR = "labels"  # the annotator writes frog_labels_<initials>.csv here
 
 AUDIO_EXTENSIONS = {".wav", ".flac", ".mp3", ".ogg"}
-SEP = "__"  # joins the parts of an ID: source__site__recording__s000000
-WINDOW_SECONDS = 3.0
+SEP = "__"  # joins the parts of an ID: dataset__site__recording__s000000
+BACKGROUND_COLUMNS = ["insects", "birds_mammals", "rain", "wind", "water", "human", "handling"]
 HIGH_RES_SUBTYPES = {"PCM_24", "PCM_32", "FLOAT", "DOUBLE"}
 
 DESIGN_KEYS = ["nights_per_site", "segments_per_night", "segment_seconds", "min_gap_seconds",
                "night_starts_at", "max_segments_per_site", "seed"]
 # Settings that decide which segments exist. They can't change once sampling has started.
-LOCKED_KEYS = ["source", "path_pattern", "recording_time", "sites", "hours", "months",
+LOCKED_KEYS = ["dataset_name", "file_name_pattern", "recording_time", "sites", "hours", "months",
                "segments_per_night", "segment_seconds", "min_gap_seconds", "night_starts_at", "seed"]
 
 SEGMENT_COLUMNS = ["seq", "id", "path", "start_time", "end_time", "source", "site", "recording",
                    "source_path", "offset_s", "local_time", "night", "stratum", "sample_rate", "round"]
-LABEL_COLUMNS = ["frog_in_window", "window_start", "window_end", "species_1", "clarity",
-                 "species_2", "clarity_2", "species_3", "clarity_3",
-                 "insects", "birds_mammals", "rain", "wind", "water", "human", "handling",
-                 "unsure_reason", "notes"]
+LABEL_COLUMNS = ["frogs", "unsure"] + BACKGROUND_COLUMNS + ["notes"]
 
 
 # ─── Config ──────────────────────────────────────────────────────────────────
 
-def load_config(source: str, contributor: str, audio_dir: str, path_pattern: str,
-                time_format: str | None, file_timezone: str, local_timezone: str,
-                sites: list | None = None, hours: list | None = None, months: list | None = None,
-                rounds: int = 1) -> dict:
-    """Combine the notebook's step 1 settings with the sampling design in config/sampling.yaml.
+def load_config(dataset_name: str, data_owner: str, your_initials: str, audio_folder: str,
+                file_name_pattern: str, time_format: str | None, time_zone: str,
+                file_times_in_utc: bool = False, sites: list | None = None, hours: list | None = None,
+                months: list | None = None, rounds: int = 1) -> dict:
+    """Combine the collaborator's settings with the project's sampling design.
 
     Stops on anything invalid, saying where to fix it.
     """
     design = yaml.safe_load(DESIGN_YAML.read_text()) or {}
 
-    errors = []  # in the notebook
-    if not source or not re.fullmatch(r"[a-z0-9][a-z0-9-]*", str(source)):
-        errors.append("SOURCE: use lowercase letters, digits and hyphens, e.g. 'ucb-ponds'")
-    if not str(contributor or "").strip():
-        errors.append("CONTRIBUTOR: enter your name")
-    if not str(audio_dir or "").strip():  # checked as a folder in sample(), the only step that reads it
-        errors.append("AUDIO_DIR: enter the folder with your recordings")
-    if "{site}" not in str(path_pattern):
-        errors.append("PATH_PATTERN: must contain {site}")
-    for name, tz in (("FILE_TIMEZONE", file_timezone), ("LOCAL_TIMEZONE", local_timezone)):
-        if name == "FILE_TIMEZONE" and str(tz).lower() == "local":
-            continue
+    errors = []  # collaborator settings
+    clean_name = _dataset_name(dataset_name)
+    if not clean_name:
+        errors.append("DATASET_NAME: enter a short name for this dataset, e.g. 'ucb-ponds'")
+    if not str(data_owner or "").strip():
+        errors.append("DATA_OWNER: enter the name of the person who owns the recordings")
+    if not re.fullmatch(r"[A-Za-z0-9-]+", str(your_initials or "")) or your_initials == "XX":
+        errors.append("YOUR_INITIALS: enter your initials, e.g. 'JD'")
+    if not str(audio_folder or "").strip():
+        errors.append("AUDIO_FOLDER: enter the folder with your recordings")
+    if "{site}" not in str(file_name_pattern):
+        errors.append("FILE_NAME_PATTERN: must contain {site}")
+    time_format, time_zone = time_format or None, time_zone or None
+    if time_format and "%" not in str(time_format):
+        errors.append("TIME_FORMAT: use % codes, e.g. '%Y%m%d_%H%M%S', or None if file names have no time")
+    if time_zone:
         try:
-            pd.Timestamp(0).tz_localize(tz or "")
+            pd.Timestamp(0).tz_localize(time_zone)
         except Exception:
-            errors.append(f"{name}: use a time zone name such as 'America/Los_Angeles' (got {tz!r})")
+            errors.append(f"TIME_ZONE: use a time zone name such as 'America/Los_Angeles' (got {time_zone!r})")
+    if not isinstance(file_times_in_utc, bool):
+        errors.append("FILE_TIMES_IN_UTC: use True or False")
+    elif file_times_in_utc and time_format and not time_zone:
+        errors.append("TIME_ZONE: needed when FILE_TIMES_IN_UTC = True, to turn UTC file times into local hours")
+    if not time_format and (hours or months):
+        errors.append("HOURS and MONTHS need TIME_FORMAT, to read the time from each file name")
     for name, values, lo, hi in (("HOURS", hours, 0, 23), ("MONTHS", months, 1, 12)):
         if values is not None and not (isinstance(values, (list, tuple)) and len(values)
                                        and all(isinstance(v, int) and lo <= v <= hi for v in values)):
@@ -101,7 +108,7 @@ def load_config(source: str, contributor: str, audio_dir: str, path_pattern: str
     if not isinstance(rounds, int) or rounds < 1:
         errors.append("ROUNDS: use a whole number of 1 or more")
 
-    design_errors = []  # in config/sampling.yaml
+    design_errors = []  # sampling design
     missing = [k for k in DESIGN_KEYS if k not in design]
     if missing:
         design_errors.append("missing: " + ", ".join(missing))
@@ -113,29 +120,42 @@ def load_config(source: str, contributor: str, audio_dir: str, path_pattern: str
             design_errors.append("min_gap_seconds: must be 0 or more")
         if not isinstance(design["night_starts_at"], int) or not 0 <= design["night_starts_at"] <= 23:
             design_errors.append("night_starts_at: must be a whole hour from 0 to 23")
-        if design["segment_seconds"] < WINDOW_SECONDS:
-            design_errors.append(f"segment_seconds: must be at least {WINDOW_SECONDS:g}")
 
     msg = []
     if errors:
-        msg.append("Fix these settings in step 1 of the notebook:\n  " + "\n  ".join(errors))
+        msg.append("Fix these settings:\n  " + "\n  ".join(errors))
     if design_errors:
-        msg.append(f"Fix these settings in {DESIGN_YAML}:\n  " + "\n  ".join(design_errors))
+        msg.append("Fix these sampling design settings:\n  " + "\n  ".join(design_errors))
     if msg:
         raise ValueError("\n".join(msg))
-    return {**design, "source": source, "contributor": contributor, "audio_dir": audio_dir,
-            "path_pattern": path_pattern,
-            "recording_time": {"format": time_format or None, "file_timezone": file_timezone,
-                               "local_timezone": local_timezone},
+    if clean_name != dataset_name:
+        print(f"DATASET_NAME {dataset_name!r} is saved as {clean_name!r}.")
+    return {**design, "dataset_name": clean_name, "data_owner": data_owner, "your_initials": your_initials,
+            "audio_folder": audio_folder, "file_name_pattern": file_name_pattern,
+            # TIME_ZONE is only used to convert UTC file times, so it's stored (and locked) only then
+            "recording_time": {"format": time_format, "file_times_in_utc": bool(time_format and file_times_in_utc),
+                               "time_zone": time_zone if time_format and file_times_in_utc else None},
             "sites": sorted({_clean(s) for s in sites}) if sites else None,  # sorted, so the lock compares sets
             "hours": sorted(set(hours)) if hours else None,
             "months": sorted(set(months)) if months else None,
             "rounds": rounds}
 
 
+def _dataset_name(text) -> str:
+    """A safe folder, file and ID name: 'UCB Ponds' -> 'ucb-ponds', 'Café_2024' -> 'cafe_2024'.
+
+    Lowercase (macOS and Windows don't tell 'A' from 'a' in folder names), letters and digits
+    joined by single hyphens or underscores, never '__' (it separates the parts of a clip ID).
+    """
+    text = unicodedata.normalize("NFKD", str(text or "")).encode("ascii", "ignore").decode()
+    text = re.sub(r"[^a-z0-9_]+", "-", text.strip().lower())
+    text = re.sub(r"_{2,}", "_", text)
+    return re.sub(r"[-_]{2,}", "-", text).strip("-_")
+
+
 def _dir(cfg: dict) -> Path:
-    """exports/<source>/: everything the workflow makes for this SOURCE."""
-    return EXPORTS_DIR / cfg["source"]
+    """exports/<dataset_name>/: everything the workflow makes for this dataset."""
+    return EXPORTS_DIR / cfg["dataset_name"]
 
 
 def _label_files(cfg: dict) -> list:
@@ -152,11 +172,11 @@ def _check_lock(cfg: dict, have_segments: bool) -> None:
         if changed:
             raise ValueError(
                 f"These settings changed after sampling started: {', '.join(changed)}.\n"
-                f"Change them back to the values in {lock}, or use a new SOURCE to start over.")
+                f"Change them back to the values in {lock}, or use a new DATASET_NAME to start over.")
         return
     (_dir(cfg) / LABEL_DIR).mkdir(parents=True, exist_ok=True)
     lock.write_text(yaml.safe_dump(
-        {"source": cfg["source"], "contributor": cfg["contributor"],
+        {"dataset_name": cfg["dataset_name"], "data_owner": cfg["data_owner"],
          "created": date.today().isoformat(), "locked": locked}, sort_keys=False))
 
 
@@ -180,7 +200,7 @@ def _pattern_regex(pattern: str) -> re.Pattern:
         else:
             name = token.group(1)
             if name in names:
-                raise ValueError(f"path_pattern: {{{name}}} appears twice")
+                raise ValueError(f"FILE_NAME_PATTERN: {{{name}}} appears twice")
             names.add(name)
             out += rf"(?P<{name}>[^/]+?)"
     return re.compile(out)
@@ -207,8 +227,8 @@ def _parse_time(stem: str, fmt: str | None, rx: re.Pattern | None):
 
 def build_inventory(cfg: dict) -> pd.DataFrame:
     """List every audio file at the chosen SITES and read site and local start time from its path."""
-    root = Path(cfg["audio_dir"])
-    rx = _pattern_regex(cfg["path_pattern"])
+    root = Path(cfg["audio_folder"])
+    rx = _pattern_regex(cfg["file_name_pattern"])
     tcfg = cfg["recording_time"]
     trx = _time_regex(tcfg["format"]) if tcfg["format"] else None
 
@@ -255,18 +275,15 @@ def build_inventory(cfg: dict) -> pd.DataFrame:
     if cfg["sites"]:
         unknown = sorted(set(cfg["sites"]) - set(inv.site))
         if unknown:
-            raise ValueError(f"SITES: not found in AUDIO_DIR: {', '.join(unknown)}. "
+            raise ValueError(f"SITES: not found in AUDIO_FOLDER: {', '.join(unknown)}. "
                              f"Sites found: {', '.join(sorted(inv.site.unique()))}")
         print(f"Sampling {len(cfg['sites'])} of {inv.site.nunique()} sites (SITES)")
         inv = inv[inv.site.isin(cfg["sites"])]
 
-    # Recorder clock -> local time
+    # File times are local clock times already, unless the recorder wrote UTC
     t = pd.to_datetime(inv.start_file_time)
-    if t.notna().any():
-        local_tz = tcfg["local_timezone"]
-        file_tz = local_tz if str(tcfg["file_timezone"]).lower() == "local" else tcfg["file_timezone"]
-        t = (t.dt.tz_localize(file_tz, ambiguous="NaT", nonexistent="shift_forward")
-             .dt.tz_convert(local_tz).dt.tz_localize(None))
+    if tcfg["file_times_in_utc"] and t.notna().any():
+        t = t.dt.tz_localize("UTC").dt.tz_convert(tcfg["time_zone"]).dt.tz_localize(None)
     inv = inv.assign(start_local=t).drop(columns=["start_file_time"])
     # Time order within each site; recordings with no time follow, in file-name order
     inv = inv.sort_values(["site", "start_local", "source_path"]).reset_index(drop=True)
@@ -282,7 +299,7 @@ def build_inventory(cfg: dict) -> pd.DataFrame:
     if unreadable:
         print(f"Skipped {len(unreadable)} unreadable or empty files, e.g. {unreadable[0]}")
     if not inv.pattern_ok.all():
-        print(f"{(~inv.pattern_ok).sum()} files don't match path_pattern; their site is the top folder name. "
+        print(f"{(~inv.pattern_ok).sum()} files don't match FILE_NAME_PATTERN; their site is the top folder name. "
               f"Example: {inv.loc[~inv.pattern_ok, 'source_path'].iloc[0]}")
     too_short = (inv.duration_s < cfg["segment_seconds"]).sum()
     if too_short:
@@ -426,13 +443,13 @@ def sample_segments(cfg: dict, seg_old: pd.DataFrame, inv: pd.DataFrame) -> pd.D
         for night in picked:
             for s, i, off in _sample_night(nights[night], per_night, spacing, done, rng):
                 f = files.iloc[i]
-                sid = SEP.join([cfg["source"], f.site, f.recording, f"s{off:06d}"])
+                sid = SEP.join([cfg["dataset_name"], f.site, f.recording, f"s{off:06d}"])
                 t = (f.start_local + pd.Timedelta(seconds=off)) if pd.notna(f.start_local) else pd.NaT
                 if pd.notna(t):
                     done.append(_secs(t))
                 rows.append({
-                    "id": sid, "path": f"{CLIP_DIR}/{f.site}/{sid}.flac",  # relative to exports/<source>/
-                    "start_time": 0.0, "end_time": float(seg_len), "source": cfg["source"],
+                    "id": sid, "path": f"{CLIP_DIR}/{f.site}/{sid}.flac",  # relative to exports/<dataset_name>/
+                    "start_time": 0.0, "end_time": float(seg_len), "source": cfg["dataset_name"],
                     "site": f.site, "recording": f.recording, "source_path": f.source_path, "offset_s": off,
                     "local_time": t, "night": night, "stratum": s, "sample_rate": f.sample_rate, "round": rnd})
                 got += 1
@@ -456,7 +473,7 @@ def sample_segments(cfg: dict, seg_old: pd.DataFrame, inv: pd.DataFrame) -> pd.D
     _check_segments(all_seg, spacing)
 
     # Clips first: if cutting stops halfway, segments.csv is unchanged and a rerun picks the same segments.
-    new_src = new.assign(audio_file=[(Path(cfg["audio_dir"]) / p).as_posix() for p in new.source_path],
+    new_src = new.assign(audio_file=[(Path(cfg["audio_folder"]) / p).as_posix() for p in new.source_path],
                          duration_s=float(seg_len), clip_file=[(d / p).as_posix() for p in new.path])
     cut_clips(new_src, src="audio_file", start="offset_s", duration="duration_s", dest="clip_file")
     all_seg.to_csv(d / SEGMENTS_CSV, index=False)
@@ -514,32 +531,34 @@ def _load_labels(files: list) -> pd.DataFrame:
             df["annotator"] = Path(p).stem.split("_")[-1]
         parts.append(df)
     if not parts:
-        return pd.DataFrame(columns=["id", "annotator"] + LABEL_COLUMNS)
+        return pd.DataFrame(columns=["id", "annotator", "answer"] + LABEL_COLUMNS)
     lab = pd.concat(parts, ignore_index=True)
     lab = lab.drop_duplicates(["id", "annotator"], keep="last")  # edits are appended
     for c in LABEL_COLUMNS:
         if c not in lab:
             lab[c] = np.nan
-    lab[["window_start", "window_end"]] = lab[["window_start", "window_end"]].apply(pd.to_numeric, errors="coerce")
+    lab["frogs"] = lab.frogs.apply(_tags)
+    lab["unsure"] = lab.unsure.eq("yes")
+    lab["answer"] = np.select([lab.unsure, lab.frogs.str.len() > 0], ["unsure", "frog"], "no frog")  # blank = no frog
     return lab
 
 
+def _tags(cell) -> list:
+    """A multiselect cell (a JSON list in the CSV) as a list of tags."""
+    if not isinstance(cell, str) or not cell.strip():
+        return []
+    try:
+        tags = json.loads(cell)
+    except json.JSONDecodeError:
+        return [cell]
+    return [str(t) for t in tags] if isinstance(tags, list) else [str(tags)]
+
+
 def _label_issues(seg: pd.DataFrame, lab: pd.DataFrame) -> pd.DataFrame:
-    seg_len = seg.set_index("id").end_time.astype(float)
     issues = []
     for r in lab.itertuples():
-        if r.id not in seg_len.index:
+        if r.id not in set(seg.id):
             issues.append((r.id, r.annotator, "label for a clip not in segments.csv"))
-            continue
-        if r.frog_in_window in ("yes", "unsure"):
-            if pd.isna(r.window_start) or pd.isna(r.window_end):
-                issues.append((r.id, r.annotator, f"'{r.frog_in_window}' but no window placed"))
-            elif r.window_start < -0.05 or r.window_end > seg_len[r.id] + 0.05:
-                issues.append((r.id, r.annotator, "window outside the clip"))
-            elif abs(r.window_end - r.window_start - WINDOW_SECONDS) > 0.05:
-                issues.append((r.id, r.annotator, "window is not 3 s"))
-        if r.frog_in_window == "yes" and pd.isna(r.species_1):
-            issues.append((r.id, r.annotator, "'yes' but no species"))
     return pd.DataFrame(issues, columns=["id", "annotator", "issue"])
 
 
@@ -549,15 +568,15 @@ def check_labels(cfg: dict) -> pd.DataFrame:
     lab = _load_labels(_label_files(cfg))
     issues = _label_issues(seg, lab)
 
-    first = lab.drop_duplicates("id")[["id", "frog_in_window"]]
+    first = lab.drop_duplicates("id")[["id", "answer"]]
     m = seg[["id", "site"]].merge(first, on="id", how="left")
-    prog = (m.assign(answer=m.frog_in_window.fillna("not labeled"))
+    prog = (m.assign(answer=m.answer.fillna("not labeled"))
              .pivot_table(index="site", columns="answer", values="id", aggfunc="size", fill_value=0))
     prog.insert(0, "clips", prog.sum(axis=1))
     print(f"{lab.annotator.nunique()} annotator(s), {first.id.isin(seg.id).sum()} of {len(seg)} clips labeled")
     print(prog.to_string())
-    if "not labeled" not in prog and prog.get("yes", pd.Series(0)).sum() == 0 and len(lab):
-        print("\nNo frogs in any clip so far. You can add a round of clips with ROUNDS in step 1.")
+    if "not labeled" not in prog and prog.get("frog", pd.Series(0)).sum() == 0 and len(lab):
+        print("\nNo frogs in any clip so far. You can add a round of clips with ROUNDS.")
     if len(issues):
         print(f"\n{len(issues)} answers to fix (find the id in the annotator's table):")
         print(issues.to_string(index=False))
@@ -566,10 +585,10 @@ def check_labels(cfg: dict) -> pd.DataFrame:
     return issues
 
 
-# ─── Notebook steps (collaborator) ───────────────────────────────────────────
+# ─── Collaborator steps ──────────────────────────────────────────────────────
 
 def sample(cfg: dict) -> None:
-    """Step 1: add a round of clips while there are fewer than ROUNDS, or reuse the clips there are.
+    """Add a round of clips while there are fewer than ROUNDS, or reuse the clips there are.
 
     A round is added only once every clip in the one before is labeled, so a run adds at most
     one, and rerunning never adds clips by accident. The audio folder is only read to add a round.
@@ -588,37 +607,19 @@ def sample(cfg: dict) -> None:
             print(f"Round {last + 1} will be added once the {todo} unlabeled clips in round {last} are labeled.")
             return
         if "night" not in seg:
-            raise RuntimeError(f"{d / SEGMENTS_CSV} was sampled with an older design. Use a new SOURCE to start over.")
-    if not Path(cfg["audio_dir"]).is_dir():
-        raise ValueError(f"Fix AUDIO_DIR in step 1 of the notebook: folder not found: "
-                         f"{Path(cfg['audio_dir']).resolve()}")
+            raise RuntimeError(f"{d / SEGMENTS_CSV} was sampled with an older design. Use a new DATASET_NAME to start over.")
+    if not Path(cfg["audio_folder"]).is_dir():
+        raise ValueError(f"Fix AUDIO_FOLDER: folder not found: "
+                         f"{Path(cfg['audio_folder']).resolve()}")
     sample_segments(cfg, seg, build_inventory(cfg))
-
-
-def annotate(cfg: dict, annotator: str):
-    """Step 2: open the labeling tool. Labels save to exports/<source>/labels/frog_labels_<annotator>.csv."""
-    if not str(annotator or "").strip() or annotator == "XX":
-        raise ValueError("Set ANNOTATOR to your initials in step 1.")
-    d = _dir(cfg)
-    if not (d / SEGMENTS_CSV).exists():
-        raise RuntimeError("Nothing to label yet. Run step 1 first.")
-    from jupyter_bioacoustic import BioacousticAnnotator
-    # segments.csv lists clip paths relative to exports/<source>/, so audio_prefix points the tool there.
-    ann = BioacousticAnnotator(config=ANNOTATOR_YAML, project_name=f"Frog windows: {cfg['source']}",
-                               data=(d / SEGMENTS_CSV).as_posix(), data_index_column="id",
-                               audio_column="path", audio_prefix=d.as_posix(),
-                               output_path=(d / LABEL_DIR / f"frog_labels_{annotator}.csv").as_posix(),
-                               output_index_column="id", annotator=annotator)
-    ann.open()
-    return ann  # keep a reference, so the tool stays connected
 
 
 # ─── Export (collaborator) ───────────────────────────────────────────────────
 
 def export_source(cfg: dict, force: bool = False) -> None:
-    """Step 3: once every clip is labeled, zip exports/<source>/ into exports/<source>_<date>.zip.
+    """Once every clip is labeled, zip exports/<dataset_name>/ into exports/<dataset_name>_<date>.zip.
 
-    Until then it only shows progress. The new zip replaces earlier ones for this source.
+    Until then it only shows progress. The new zip replaces earlier ones for this dataset.
     """
     issues = check_labels(cfg)
     d = _dir(cfg)
@@ -628,7 +629,7 @@ def export_source(cfg: dict, force: bool = False) -> None:
         print("Fix the answers above, then run this cell again.")
         return
     if todo and not force:
-        print(f"{todo} clips still need labels. Label them in step 2, then run this cell again.")
+        print(f"{todo} clips still need labels. Label them, then run this cell again.")
         return
 
     try:
@@ -643,7 +644,9 @@ def export_source(cfg: dict, force: bool = False) -> None:
 
     zip_path = Path(shutil.make_archive(str(EXPORTS_DIR / f"{d.name}_{date.today():%Y%m%d}"),
                                         "zip", root_dir=EXPORTS_DIR, base_dir=d.name)).resolve()
-    old = [p for p in EXPORTS_DIR.glob(f"{d.name}_*.zip") if p.resolve() != zip_path]  # SOURCE has no "_"
+    # Only this dataset's zips: name_YYYYMMDD.zip, so dataset "ucb" never deletes "ucb_ponds_<date>.zip"
+    ours = re.compile(rf"{re.escape(d.name)}_\d{{8}}\.zip")
+    old = [p for p in EXPORTS_DIR.glob("*.zip") if ours.fullmatch(p.name) and p.resolve() != zip_path]
     for p in old:
         p.unlink()
     print(f"Send this file: {zip_path}" + (f" (replaces {', '.join(p.name for p in old)})" if old else ""))
@@ -652,7 +655,7 @@ def export_source(cfg: dict, force: bool = False) -> None:
 # ─── Project lead ────────────────────────────────────────────────────────────
 
 def ingest_source(path: str, dataset_root: str = "dataset") -> Path:
-    """Check a received zip (or folder) and copy it into dataset/sources/<source>/.
+    """Check a received zip (or folder) and copy it into dataset/sources/<dataset_name>/.
 
     Re-sending is safe: new clips are added, and labels and segments.csv are replaced.
     """
@@ -672,7 +675,7 @@ def ingest_source(path: str, dataset_root: str = "dataset") -> Path:
         if missing:
             raise ValueError(f"Missing from {path}: {', '.join(missing)}")
         info = yaml.safe_load((src_dir / "source.yaml").read_text())
-        name = info["source"]
+        name = info["dataset_name"]
         seg = pd.read_csv(src_dir / "segments.csv")
         problems = []
         if seg.id.duplicated().any():
@@ -691,9 +694,9 @@ def ingest_source(path: str, dataset_root: str = "dataset") -> Path:
         dest = root / "sources" / name
         if (dest / "source.yaml").exists():
             old = yaml.safe_load((dest / "source.yaml").read_text())
-            if old.get("contributor") != info.get("contributor"):
-                raise ValueError(f"A source named '{name}' already exists from {old.get('contributor')!r}. "
-                                 "Ask the sender to choose a different source name.")
+            if old.get("data_owner") != info.get("data_owner"):
+                raise ValueError(f"A dataset named '{name}' already exists from {old.get('data_owner')!r}. "
+                                 "Ask the sender to choose a different DATASET_NAME.")
         shutil.copytree(src_dir / "clips", dest / "clips", dirs_exist_ok=True)
         if (dest / "labels").exists():
             shutil.rmtree(dest / "labels")
@@ -708,7 +711,6 @@ def ingest_source(path: str, dataset_root: str = "dataset") -> Path:
 def _species_codes(species_csv: str) -> dict:
     sp = pd.read_csv(species_csv)
     codes = dict(zip(sp.common_name, sp.code))
-    codes["unknown_frog"] = "UNKNOWN"
     return codes
 
 
@@ -719,14 +721,12 @@ def _kappa(a: pd.Series, b: pd.Series) -> float:
     return float("nan") if pe == 1 else (po - pe) / (1 - pe)
 
 
-def build_dataset(dataset_root: str = "dataset", species_csv: str = "config/species.csv",
-                  cut: bool = False) -> pd.DataFrame:
-    """Merge every received source into one table of labeled 3 s windows.
+def build_dataset(dataset_root: str = "dataset", species_csv: str = "config/species.csv") -> pd.DataFrame:
+    """Merge every received source into one table of labeled clips.
 
     Writes dataset/build/v<date>/: segments.csv, labels.csv (every answer from every
-    annotator), windows.csv (one row per usable window, with species columns) and
+    annotator), clips.csv (one row per usable clip, with species columns) and
     review.csv (unsure answers and disagreements between annotators).
-    With cut=True, also cuts each window into build/.../clips/<source>/<window_id>.flac.
     """
     root = Path(dataset_root)
 
@@ -741,15 +741,11 @@ def build_dataset(dataset_root: str = "dataset", species_csv: str = "config/spec
     lab = lab[lab.id.isin(seg.id)]
 
     codes = _species_codes(species_csv)
-    status = {"yes": "positive", "no": "negative", "unsure": "unsure", "unusable": "excluded"}
-    seg_len = seg.set_index("id").end_time.astype(float)
-    lab["status"] = lab.frog_in_window.map(status).fillna("excluded")
-    lab["species"] = lab[["species_1", "species_2", "species_3"]].apply(
-        lambda r: tuple(sorted({codes.get(v, v) for v in r.dropna()})), axis=1)
-    center = (lab.id.map(seg_len) - WINDOW_SECONDS) / 2
-    lab["start"] = np.where(lab.status == "negative", center, lab.window_start)
+    status = {"frog": "positive", "no frog": "negative", "unsure": "unsure"}
+    lab["status"] = lab.answer.map(status)
+    lab["species"] = lab.frogs.apply(lambda t: tuple(sorted({codes.get(v, v) for v in t})))
 
-    # Agreement on double-labeled segments (answer only; species and window are checked below)
+    # Agreement on double-labeled segments (answer only; species are checked below)
     pairs = lab.groupby("id").filter(lambda g: len(g) > 1).groupby("id").head(2)
     if len(pairs):
         a = pairs.groupby("id").nth(0).set_index("id").status
@@ -758,52 +754,39 @@ def build_dataset(dataset_root: str = "dataset", species_csv: str = "config/spec
                      f"(kappa {_kappa(a, b):.2f})")
 
     def consensus(g):
-        if len(g) == 1:
-            return g.iloc[0][["status", "species", "start"]]
-        same = g.status.nunique() == 1 and g.species.nunique() == 1
-        if same and g.status.iloc[0] in ("positive", "unsure"):
-            same = (g.start.max() - g.start.min()) <= WINDOW_SECONDS / 2  # windows overlap by half
-        if not same:
-            return pd.Series({"status": "disagreement", "species": (), "start": np.nan})
-        return pd.Series({"status": g.status.iloc[0], "species": g.species.iloc[0], "start": g.start.mean()})
+        if g.status.nunique() == 1 and g.species.nunique() == 1:
+            return g.iloc[0][["status", "species"]]
+        return pd.Series({"status": "disagreement", "species": ()})
 
     con = lab.groupby("id").apply(consensus, include_groups=False).reset_index()
     if len(pairs):
         full = (~con[con.id.isin(a.index)].status.eq("disagreement")).mean()
-        print(f"{agreement}. Same answer, species and window: {full:.0%}")
-    win = seg.merge(con, on="id", how="inner")
-    win["site_key"] = win.source + SEP + win.site
-    win["window_id"] = [f"{i}{SEP}w{int(round(s * 1000)):05d}" if pd.notna(s) else ""
-                        for i, s in zip(win.id, win.start)]
-    win["end"] = win.start + WINDOW_SECONDS
+        print(f"{agreement}. Same answer and species: {full:.0%}")
+    clips = seg.merge(con, on="id", how="inner")
+    clips["site_key"] = clips.source + SEP + clips.site
 
-    all_codes = sorted({c for sp in win.species for c in sp})
+    all_codes = sorted({c for sp in clips.species for c in sp})
     for c in all_codes:
-        win[f"sp_{c}"] = win.species.apply(lambda sp, c=c: int(c in sp))
-    win["species"] = win.species.apply(lambda sp: ";".join(sp))
+        clips[f"sp_{c}"] = clips.species.apply(lambda sp, c=c: int(c in sp))
+    clips["species"] = clips.species.apply(lambda sp: ";".join(sp))
 
     out = root / "build" / f"v{date.today():%Y%m%d}"
     out.mkdir(parents=True, exist_ok=True)
     seg.to_csv(out / "segments.csv", index=False)
-    lab.assign(species=lab.species.apply(";".join)).to_csv(out / "labels.csv", index=False)
-    usable = win[win.status.isin(["positive", "negative"])]
-    keep = ["window_id", "id", "clip_path", "start", "end", "source", "site", "site_key",
-            "round", "status", "species"] + [f"sp_{c}" for c in all_codes]
-    usable[keep].to_csv(out / "windows.csv", index=False)
-    win[win.status.isin(["unsure", "disagreement"])][["id", "clip_path", "status", "source", "site"]].to_csv(
+    lab.assign(species=lab.species.apply(";".join), frogs=lab.frogs.apply(";".join)).to_csv(
+        out / "labels.csv", index=False)
+    usable = clips[clips.status.isin(["positive", "negative"])]
+    keep = ["id", "clip_path", "source", "site", "site_key", "round", "status", "species"] + [
+        f"sp_{c}" for c in all_codes]
+    usable[keep].to_csv(out / "clips.csv", index=False)
+    clips[clips.status.isin(["unsure", "disagreement"])][["id", "clip_path", "status", "source", "site"]].to_csv(
         out / "review.csv", index=False)
     (out / "build_info.yaml").write_text(yaml.safe_dump(
         {"built": datetime.now().isoformat(timespec="seconds"), "sources": sorted(seg.source.unique()),
          "species_csv": species_csv}, sort_keys=False))
 
-    if cut:
-        clips = usable.assign(src=[(root / p).as_posix() for p in usable.clip_path], dur=WINDOW_SECONDS,
-                              dest=[(out / "clips" / src / f"{w}.flac").as_posix()
-                                    for src, w in zip(usable.source, usable.window_id)])
-        cut_clips(clips, src="src", start="start", duration="dur", dest="dest")
-
-    print(f"{len(usable)} windows -> {out}/windows.csv  ({(win.status == 'unsure').sum()} unsure, "
-          f"{(win.status == 'disagreement').sum()} disagreements in review.csv)")
-    print(usable.pivot_table(index="source", columns="status", values="window_id",
+    print(f"{len(usable)} clips -> {out}/clips.csv  ({(clips.status == 'unsure').sum()} unsure, "
+          f"{(clips.status == 'disagreement').sum()} disagreements in review.csv)")
+    print(usable.pivot_table(index="source", columns="status", values="id",
                              aggfunc="size", fill_value=0).to_string())
     return usable[keep]

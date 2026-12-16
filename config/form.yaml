@@ -1,123 +1,34 @@
-title:
-  value: Label frog calls
-  progress_tracker: true
-
 form:
-- annotation:
-    start_time:
-      label: window start
-      column: window_start
-    end_time:
-      label: window end
-      column: window_end
-    tools:
-    - fixed_duration:
-        window: 3
-- select:
-    label: Any frog call in the window?
-    column: frog_in_window
-    required: true
+- multiselect:
+    label: Frogs Species (select all that apply)
+    column: frogs
     items:
-    - label: 'Yes'
-      value: 'yes'
-      form: yes_form
-    - label: 'No'
-      value: 'no'
-    - label: Unsure
-      value: unsure
-      form: unsure_form
-    - label: Recording unusable
-      value: unusable
-- text: Tick every non-frog sound you hear anywhere in the 10 seconds. Leave all blank if it is quiet.
-- checkbox:
-    label: 1) Insects
-    column: insects
-- checkbox:
-    label: 2) Birds or mammals
-    column: birds_mammals
-- checkbox:
-    label: 3) Rain
-    column: rain
-- checkbox:
-    label: 4) Wind
-    column: wind
-- checkbox:
-    label: 5) Flowing water
-    column: water
-- checkbox:
-    label: 6) Voices, traffic or machinery
-    column: human
-- checkbox:
-    label: 7) Handling or microphone noise
-    column: handling
+      path: config/species.csv
+      value: common_name
+      filter_box: true
+- text: "Other sounds (select all that apply)"
+- grid:
+    columns: 2
+    gap: 6
+    unique: false   
+    items:
+    - button: {column: insects, value: 1, initial_value: 0, icon: Insects, pressed_icon: ✓ Insects, width: 150, height: 28, hot_key: '1', show_hot_key: true, color: '#a6adc8', background: '#313244', pressed_color: '#1e1e2e', pressed_background: '#89b4fa'}
+    - button: {column: birds_mammals, value: 1, initial_value: 0, icon: Birds/mammals, pressed_icon: ✓ Birds/mammals, width: 150, height: 28, hot_key: '4', show_hot_key: true, color: '#a6adc8', background: '#313244', pressed_color: '#1e1e2e', pressed_background: '#89b4fa'}
+    - button: {column: water, value: 1, initial_value: 0, icon: Water, pressed_icon: ✓ Water, width: 150, height: 28, hot_key: '2', show_hot_key: true, color: '#a6adc8', background: '#313244', pressed_color: '#1e1e2e', pressed_background: '#89b4fa'}
+    - button: {column: wind, value: 1, initial_value: 0, icon: Wind, pressed_icon: ✓ Wind, width: 150, height: 28, hot_key: '5', show_hot_key: true, color: '#a6adc8', background: '#313244', pressed_color: '#1e1e2e', pressed_background: '#89b4fa'}
+    - button: {column: human, value: 1, initial_value: 0, icon: Voices, pressed_icon: ✓ Voices, width: 150, height: 28, hot_key: '3', show_hot_key: true, color: '#a6adc8', background: '#313244', pressed_color: '#1e1e2e', pressed_background: '#89b4fa'}
+    - button: {column: machine_static, value: 1, initial_value: 0, icon: Machine/static, pressed_icon: ✓ Machine/static, width: 150, height: 28, hot_key: '6', show_hot_key: true, color: '#a6adc8', background: '#313244', pressed_color: '#1e1e2e', pressed_background: '#89b4fa'}
 - textbox:
     label: Notes
     column: notes
     multiline: true
-
-dynamic_forms:
-  yes_form:
-  - select:
-      label: Species 1
-      column: species_1
-      required: true
-      items:
-        path: config/species.csv
-        value: common_name
-        filter_box: true
-        not_available:
-          label: Unknown frog
-          value: unknown_frog
-  - select:
-      label: Species 1 call is
-      column: clarity
-      required: true
-      items: [clear, faint]
-  - select:
-      label: Species 2 (optional)
-      column: species_2
-      items:
-        path: config/species.csv
-        value: common_name
-        filter_box: true
-        not_available:
-          label: Unknown frog
-          value: unknown_frog
-  - select:
-      label: Species 2 call is
-      column: clarity_2
-      required: false
-      items: [clear, faint]
-  - select:
-      label: Species 3 (optional)
-      column: species_3
-      items:
-        path: config/species.csv
-        value: common_name
-        filter_box: true
-        not_available:
-          label: Unknown frog
-          value: unknown_frog
-  - select:
-      label: Species 3 call is
-      column: clarity_3
-      required: false
-      items: [clear, faint]
-
-  unsure_form:
-  - select:
-      label: Why unsure?
-      column: unsure_reason
-      required: true
-      items:
-      - too faint
-      - call cut off at the clip edge
-      - might not be a frog
-      - masked by noise
-      - other (explain in notes)
-
+- grid:
+    columns: 2
+    gap: 6
+    unique: false  
+    items:
+    - button: {column: unsure, value: 'yes', initial_value: 'no', icon: Unsure, pressed_icon: ✓ Unsure, label: Unsure about these tags, width: 150, height: 28, hot_key: u, show_hot_key: true, color: '#a6adc8', background: '#313244', pressed_color: '#1e1e2e', pressed_background: '#fab387'}
+    - button: {submit: true, icon: Submit, label: Submit, width: 306, height: 28, hot_key: s, show_hot_key: true, color: '#ffffff', background: '#2e7d32'}
 submission_buttons:
-  line: true
   previous: true
-  submit:
-    label: Submit
+  next: true

@@ -13,7 +13,7 @@ ipykernel = ">=7.4.0,<8"
 python-dateutil = "<3"
 
 [pypi-dependencies]
-jupyter-bioacoustic = "==0.9.3"  # the version named in the README's Methods
+jupyter-bioacoustic = "==0.10.0"
 
 [tasks]
 # Opens the browser already logged in (no token to copy).
